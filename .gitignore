@@ -1,0 +1,11 @@
+# Build output
+build/
+
+# Compiled objects and binaries
+*.o
+*.a
+*.out
+*.dSYM/
+
+# Editor and OS cruft
+.DS_Store

@@ -11,6 +11,18 @@
 //   run <cookie> <x> [guard]              run f(x); with a guard, only if present
 //   list                                  show what is in the table
 //   kinds                                 show the registered kinds
+//
+// On top of that sits the pipeline: flow tables of rules that match an input
+// with a value and a mask, run a function, and either output the result or
+// hand it to another table.
+//
+//   rule <k=v ...>                        install a rule
+//   rules [table]                         show the rules
+//   delrule <table> <rule>                remove a rule
+//   tables                                show the tables
+//   loadrules <file>                      install every rule of a file
+//   walk <x> [table]                      walk the pipeline, printing the path
+//
 //   help                                  command summary
 //   quit                                  exit
 //
@@ -24,17 +36,14 @@
 #include <vector>
 
 #include "function_table.h"
+#include "pipeline.h"
 #include "registry.h"
 
 namespace {
 
+// Decimal or 0x hex, the same syntax the row parsers accept.
 bool ParseU64(const std::string& s, std::uint64_t* out) {
-    if (s.empty()) return false;
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
-    }
-    *out = std::strtoull(s.c_str(), nullptr, 10);
-    return true;
+    return ft::ParseNumber(s, out);
 }
 
 void PrintHelp() {
@@ -46,8 +55,16 @@ void PrintHelp() {
         "  run <cookie> <x> [guard]    run f(x), optionally only if guard is present\n"
         "  list                        list the table\n"
         "  kinds                       list the registered kinds\n"
+        "pipeline:\n"
+        "  rule table=<n> prio=<n> match=<n> mask=<n> fn=<name|cookie> [goto=<n>]\n"
+        "  rules [table]               list the rules\n"
+        "  delrule <table> <rule>      remove a rule\n"
+        "  tables                      list the tables\n"
+        "  loadrules <file>            install every rule of a file\n"
+        "  walk <x> [table]            walk the pipeline from table (default 0)\n"
         "  help                        this text\n"
-        "  quit                        exit\n");
+        "  quit                        exit\n"
+        "numbers may be decimal or 0x hex; mask=0 is a wildcard\n");
 }
 
 void PrintKinds(const ft::Registry& registry) {
@@ -64,9 +81,45 @@ void PrintResult(const ft::Result& r) {
     }
 }
 
+void PrintRule(const ft::FunctionTable& table, ft::TableId tid, const ft::Rule& r) {
+    std::printf("  table %u %s (%s)\n", tid, r.ToString().c_str(),
+                table.NameOf(r.cookie).c_str());
+}
+
+// Prints every hop, so a walk can be checked by hand.
+void PrintWalk(const ft::FunctionTable& table, const ft::Walk& w) {
+    for (const ft::Hop& h : w.path) {
+        std::printf("  table %u rule %llu %s: %llu -> %llu%s",
+                    h.table, static_cast<unsigned long long>(h.rule),
+                    table.NameOf(h.cookie).c_str(),
+                    static_cast<unsigned long long>(h.input),
+                    static_cast<unsigned long long>(h.output),
+                    h.has_next ? "" : " (output)");
+        if (h.has_next) std::printf(" goto %u\n", h.next_table);
+        else std::printf("\n");
+    }
+    if (w.ok()) {
+        std::printf("ok %llu in %zu hop(s)\n",
+                    static_cast<unsigned long long>(w.output), w.path.size());
+    } else {
+        std::printf("error %s at table %u after %zu hop(s)\n",
+                    ft::ToString(w.status), w.stopped_at, w.path.size());
+    }
+}
+
+// A rule's fn= may be a function name or a cookie number.
+ft::Cookie ResolveFunction(const ft::FunctionTable& table, const std::string& text) {
+    const ft::Cookie by_name = table.FindByName(text);
+    if (by_name != ft::kNoCookie) return by_name;
+    std::uint64_t n = 0;
+    if (ParseU64(text, &n) && table.Contains(n)) return static_cast<ft::Cookie>(n);
+    return ft::kNoCookie;
+}
+
 // Handles one command line. Returns false when asked to quit.
 bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
-              const std::string& line, std::vector<ft::Cookie>& order) {
+              ft::Pipeline& pipeline, const std::string& line,
+              std::vector<ft::Cookie>& order) {
     std::istringstream in(line);
     std::string cmd;
     if (!(in >> cmd)) return true;  // blank line
@@ -150,6 +203,101 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
                             table.NameOf(c).c_str());
             }
         }
+    } else if (cmd == "rule") {
+        std::string rest, token;
+        while (in >> token) rest += (rest.empty() ? "" : " ") + token;
+
+        ft::RuleSpec spec;
+        std::string error;
+        if (!ft::ParseRuleLine(rest, &spec, &error)) {
+            std::printf("error %s\n", error.c_str());
+            return true;
+        }
+        const ft::Cookie cookie = ResolveFunction(table, spec.function_name);
+        if (cookie == ft::kNoCookie) {
+            std::printf("error no function '%s'\n", spec.function_name.c_str());
+            return true;
+        }
+        ft::Rule rule;
+        rule.priority = spec.priority;
+        rule.match = spec.match;
+        rule.mask = spec.mask;
+        rule.cookie = cookie;
+        rule.action = spec.has_goto ? ft::Action::Goto : ft::Action::Output;
+        rule.next_table = spec.next_table;
+        const ft::RuleId id = pipeline.EnsureTable(spec.table).AddRule(rule);
+        std::printf("ok rule %llu in table %u\n",
+                    static_cast<unsigned long long>(id), spec.table);
+    } else if (cmd == "rules") {
+        std::string arg;
+        if (in >> arg) {
+            std::uint64_t tid = 0;
+            if (!ParseU64(arg, &tid)) {
+                std::printf("error usage: rules [table]\n");
+                return true;
+            }
+            const ft::FlowTable* t = pipeline.Find(static_cast<ft::TableId>(tid));
+            if (t == nullptr) {
+                std::printf("error NoSuchTable\n");
+                return true;
+            }
+            std::printf("table %u has %zu rule(s)\n", t->id(), t->Size());
+            for (const ft::Rule& r : t->rules()) PrintRule(table, t->id(), r);
+        } else {
+            std::printf("%zu rule(s) in %zu table(s)\n", pipeline.RuleCount(),
+                        pipeline.TableCount());
+            for (ft::TableId tid : pipeline.TableIds()) {
+                for (const ft::Rule& r : pipeline.Find(tid)->rules()) {
+                    PrintRule(table, tid, r);
+                }
+            }
+        }
+    } else if (cmd == "delrule") {
+        std::string a, b;
+        std::uint64_t tid = 0, rid = 0;
+        if (!(in >> a >> b) || !ParseU64(a, &tid) || !ParseU64(b, &rid)) {
+            std::printf("error usage: delrule <table> <rule>\n");
+            return true;
+        }
+        ft::FlowTable* t = pipeline.Mutable(static_cast<ft::TableId>(tid));
+        if (t == nullptr) {
+            std::printf("error NoSuchTable\n");
+        } else if (t->RemoveRule(rid)) {
+            std::printf("ok deleted rule %llu from table %llu\n",
+                        static_cast<unsigned long long>(rid),
+                        static_cast<unsigned long long>(tid));
+        } else {
+            std::printf("error NotFound\n");
+        }
+    } else if (cmd == "tables") {
+        std::printf("%zu table(s)\n", pipeline.TableCount());
+        for (ft::TableId tid : pipeline.TableIds()) {
+            std::printf("  table %u: %zu rule(s)\n", tid, pipeline.Find(tid)->Size());
+        }
+    } else if (cmd == "loadrules") {
+        std::string path;
+        if (!(in >> path)) {
+            std::printf("error usage: loadrules <file>\n");
+            return true;
+        }
+        const ft::RuleLoadReport report =
+            ft::LoadRulesFromFile(path, table, &pipeline);
+        for (const std::string& e : report.errors) {
+            std::printf("error %s\n", e.c_str());
+        }
+        std::printf("ok loaded %zu of %zu rules\n", report.added, report.rows_read);
+    } else if (cmd == "walk") {
+        std::string a, b;
+        std::uint64_t x = 0, start = 0;
+        if (!(in >> a) || !ParseU64(a, &x)) {
+            std::printf("error usage: walk <x> [table]\n");
+            return true;
+        }
+        if (in >> b && !ParseU64(b, &start)) {
+            std::printf("error table must be a number\n");
+            return true;
+        }
+        PrintWalk(table, pipeline.Run(table, x, static_cast<ft::TableId>(start)));
     } else {
         std::printf("error unknown command '%s' (try: help)\n", cmd.c_str());
     }
@@ -161,12 +309,31 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
 int main(int argc, char** argv) {
     const ft::Registry registry = ft::BuiltinRegistry();
     ft::FunctionTable table;
+    ft::Pipeline pipeline;
     std::vector<ft::Cookie> order;  // insertion order, for stable listing
 
-    // An external source named on the command line is loaded before the first
-    // command, so the table can start populated: table_demo data/functions.db
+    // Sources named on the command line are loaded before the first command, so
+    // the table and pipeline can start populated. Functions must come first,
+    // since a rule resolves its function by name:
+    //
+    //   table_demo data/functions.db --rules data/pipeline.db
     for (int i = 1; i < argc; ++i) {
-        const ft::LoadReport report = ft::LoadSpecsFromFile(argv[i], registry, &table);
+        const std::string arg = argv[i];
+        if (arg == "--rules") {
+            if (i + 1 >= argc) {
+                std::printf("error --rules needs a file\n");
+                return 2;
+            }
+            const ft::RuleLoadReport report =
+                ft::LoadRulesFromFile(argv[++i], table, &pipeline);
+            for (const std::string& e : report.errors) {
+                std::printf("error %s\n", e.c_str());
+            }
+            std::printf("ok loaded %zu of %zu rules\n", report.added,
+                        report.rows_read);
+            continue;
+        }
+        const ft::LoadReport report = ft::LoadSpecsFromFile(arg, registry, &table);
         for (ft::Cookie c : report.cookies) {
             order.push_back(c);
             std::printf("ok cookie %llu %s\n", static_cast<unsigned long long>(c),
@@ -186,7 +353,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         if (!std::getline(std::cin, line)) break;
-        if (!Dispatch(registry, table, line, order)) break;
+        if (!Dispatch(registry, table, pipeline, line, order)) break;
     }
     return 0;
 }

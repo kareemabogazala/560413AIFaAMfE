@@ -6,20 +6,31 @@
 #include <sstream>
 
 namespace ft {
-namespace {
 
-bool ParseU64(const std::string& s, std::uint64_t* out) {
+bool ParseNumber(const std::string& s, std::uint64_t* out) {
     if (s.empty()) return false;
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
+    int base = 10;
+    std::size_t start = 0;
+    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        base = 16;
+        start = 2;
+    }
+    if (start >= s.size()) return false;
+    for (std::size_t i = start; i < s.size(); ++i) {
+        const char c = s[i];
+        const bool digit = c >= '0' && c <= '9';
+        const bool hex = base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+        if (!digit && !hex) return false;
     }
     errno = 0;
     char* end = nullptr;
-    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+    const unsigned long long v = std::strtoull(s.c_str() + start, &end, base);
     if (errno != 0 || end == nullptr || *end != '\0') return false;
     *out = static_cast<std::uint64_t>(v);
     return true;
 }
+
+namespace {
 
 // A deterministic 64-bit mix (splitmix64 finalizer). Same input, same output,
 // every run: the simulator needs f to be reproducible.
@@ -132,7 +143,7 @@ std::uint64_t Params::GetU64(const std::string& key, std::uint64_t fallback,
     auto it = kv_.find(key);
     if (it == kv_.end()) return fallback;
     std::uint64_t v = 0;
-    if (!ParseU64(it->second, &v)) {
+    if (!ParseNumber(it->second, &v)) {
         if (bad != nullptr) *bad = true;
         return fallback;
     }

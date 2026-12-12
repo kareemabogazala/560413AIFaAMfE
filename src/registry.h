@@ -22,6 +22,10 @@
 
 namespace ft {
 
+// Parses an unsigned integer, decimal or 0x-prefixed hex. Returns false on
+// anything else. Shared so every row parser accepts the same number syntax.
+bool ParseNumber(const std::string& text, std::uint64_t* out);
+
 // The parameters of one row, as key -> value text.
 class Params {
   public:

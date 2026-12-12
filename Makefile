@@ -2,10 +2,10 @@ CXX      ?= c++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2
 
 BUILD := build
-LIB   := src/function_table.cpp src/registry.cpp
-HDRS  := src/function_table.h src/registry.h
+LIB   := src/function_table.cpp src/registry.cpp src/pipeline.cpp
+HDRS  := src/function_table.h src/registry.h src/pipeline.h
 BIN   := $(BUILD)/table_demo
-TESTS := $(BUILD)/scale_tests
+TESTS := $(BUILD)/scale_tests $(BUILD)/pipeline_tests
 
 all: $(BIN) $(TESTS)
 
@@ -13,16 +13,22 @@ $(BIN): $(LIB) src/main.cpp $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -Isrc $(LIB) src/main.cpp -o $@
 
-$(TESTS): $(LIB) test/scale_tests.cpp $(HDRS)
+$(BUILD)/scale_tests: $(LIB) test/scale_tests.cpp $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -Isrc $(LIB) test/scale_tests.cpp -o $@
 
-run: $(BIN)
-	./$(BIN) data/functions.db
+$(BUILD)/pipeline_tests: $(LIB) test/pipeline_tests.cpp $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -Isrc $(LIB) test/pipeline_tests.cpp -o $@
 
-# 10000 functions, 10 calls each. Override: make test ARGS="100000 5"
+run: $(BIN)
+	./$(BIN) data/functions.db --rules data/pipeline.db
+
+# Correctness first, then scale. Override the sizes with
+#   make test ARGS="100000 5 20000"
 test: $(TESTS)
-	./$(TESTS) $(ARGS)
+	./$(BUILD)/pipeline_tests
+	./$(BUILD)/scale_tests $(ARGS)
 
 clean:
 	rm -rf $(BUILD)

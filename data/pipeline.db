@@ -1,0 +1,23 @@
+# Flow rules: the pipeline over the function table.
+#
+# One rule per line. A rule matches an input with a value and a mask:
+#   (x & mask) == (match & mask)
+# so mask=0 is a wildcard and an omitted mask with a match is an exact match.
+# A rule names its function by name; 'goto' chains to another table, and a rule
+# with no goto outputs its result.
+#
+# Keys: table, prio, match, mask, fn, goto.
+#
+# Table 0 splits on the low nibble, table 1 finishes the work.
+
+# even inputs (low bit clear) are tripled, then go to table 1
+table=0  prio=100  match=0x0  mask=0x1   fn=triple     goto=1
+# odd inputs get 100 added, then go to table 1
+table=0  prio=100  match=0x1  mask=0x1   fn=plus100    goto=1
+# nothing else can reach here, but a wildcard table-miss rule is good practice
+table=0  prio=0    mask=0x0             fn=passthrough goto=1
+
+# table 1: anything that landed on a multiple of 0x100 is cubed and output
+table=1  prio=200  match=0x0  mask=0xff  fn=cube        
+# everything else is translated under configuration 7 and output
+table=1  prio=0    mask=0x0             fn=tr7

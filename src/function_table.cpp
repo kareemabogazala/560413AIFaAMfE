@@ -33,6 +33,13 @@ const std::string& FunctionTable::NameOf(Cookie cookie) const {
     return it == entries_.end() ? kEmpty : it->second.name;
 }
 
+Cookie FunctionTable::FindByName(const std::string& name) const {
+    for (const auto& kv : entries_) {
+        if (kv.second.name == name) return kv.first;
+    }
+    return kNoCookie;
+}
+
 Result FunctionTable::Run(Cookie target, std::uint64_t input) const {
     auto it = entries_.find(target);
     if (it == entries_.end()) return Result{Status::NotFound, 0};

@@ -56,6 +56,10 @@ class FunctionTable {
     std::size_t Size() const { return entries_.size(); }
     const std::string& NameOf(Cookie cookie) const;  // "" if unknown
 
+    // Returns the cookie of the first entry with this name, or kNoCookie.
+    // Names are labels, not keys: nothing stops two entries sharing one.
+    Cookie FindByName(const std::string& name) const;
+
     // Runs the function behind `target`.
     Result Run(Cookie target, std::uint64_t input) const;
 

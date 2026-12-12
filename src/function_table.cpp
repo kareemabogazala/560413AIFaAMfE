@@ -13,9 +13,9 @@ const char* ToString(Status s) {
 }
 
 Cookie FunctionTable::Add(Func fn, std::string name) {
-    if (fn == nullptr) return kNoCookie;
+    if (!fn) return kNoCookie;
     const Cookie cookie = next_cookie_++;
-    entries_.emplace(cookie, Entry{fn, std::move(name)});
+    entries_.emplace(cookie, Entry{std::move(fn), std::move(name)});
     return cookie;
 }
 
@@ -36,7 +36,7 @@ const std::string& FunctionTable::NameOf(Cookie cookie) const {
 Result FunctionTable::Run(Cookie target, std::uint64_t input) const {
     auto it = entries_.find(target);
     if (it == entries_.end()) return Result{Status::NotFound, 0};
-    if (it->second.fn == nullptr) return Result{Status::BadFunction, 0};
+    if (!it->second.fn) return Result{Status::BadFunction, 0};
     return Result{Status::Ok, it->second.fn(input)};
 }
 

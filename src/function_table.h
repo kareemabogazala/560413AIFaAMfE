@@ -11,6 +11,7 @@
 #define FUNCTION_TABLE_H
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 
@@ -21,7 +22,12 @@ using Cookie = std::uint64_t;
 constexpr Cookie kNoCookie = 0;
 
 // The one function shape the table stores for now.
-using Func = std::uint64_t (*)(std::uint64_t input);
+//
+// This is a std::function, not a bare function pointer, so an entry can hold a
+// closure that carries its own parameters (table_id, a factor, a cost profile).
+// A plain function pointer still converts to it, so nothing that worked before
+// stops working.
+using Func = std::function<std::uint64_t(std::uint64_t input)>;
 
 enum class Status {
     Ok,            // target ran, output is valid
@@ -40,7 +46,7 @@ struct Result {
 
 class FunctionTable {
   public:
-    // Adds a function and returns its fresh cookie. Returns kNoCookie if fn is null.
+    // Adds a function and returns its fresh cookie. Returns kNoCookie if fn is empty.
     Cookie Add(Func fn, std::string name = "");
 
     // Removes the entry. Returns false if the cookie was not in the table.
@@ -59,7 +65,7 @@ class FunctionTable {
 
   private:
     struct Entry {
-        Func fn = nullptr;
+        Func fn;
         std::string name;
     };
 

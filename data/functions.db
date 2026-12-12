@@ -1,0 +1,13 @@
+# The external source that decides what goes into the function table.
+# One row per line, key=value pairs. 'kind' names a compiled-in kind,
+# 'name' is an optional label, everything else is a parameter for that kind.
+#
+# Stands in for a DB table: a real query would produce the same rows.
+
+kind=identity   name=passthrough
+kind=scale      factor=3          name=triple
+kind=offset     delta=100         name=plus100
+kind=power      exp=3             name=cube
+kind=constant   value=42          name=answer
+kind=translate  table_id=7  cost_profile=slow  name=tr7
+kind=translate  table_id=2  cost_profile=fast  name=tr2

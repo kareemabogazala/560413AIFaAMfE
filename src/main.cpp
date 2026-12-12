@@ -1,87 +1,59 @@
 // Command-driven front end over the function table.
 //
 // Reads one command per line from stdin, so it works interactively or from a
-// piped script. The API is three calls: add, delete, run.
+// piped script. The API is three calls: add, delete, run. Functions come from
+// the registry of compiled-in kinds; which of them enter the table, and with
+// which parameters, is decided outside the binary -- by the rows `load` reads.
 //
-//   add <kind> [name]        add a function, prints its cookie
-//   del <cookie>             delete a function
-//   run <cookie> <x> [guard] run f(x); with a guard cookie, only if it is present
-//   list                     show what is in the table
-//   kinds                    show the function kinds available to add
-//   help                     command summary
-//   quit                     exit
+//   add <kind> [k=v ...] [name=<label>]   add a function, prints its cookie
+//   load <file>                           add every row of an external source
+//   del <cookie>                          delete a function
+//   run <cookie> <x> [guard]              run f(x); with a guard, only if present
+//   list                                  show what is in the table
+//   kinds                                 show the registered kinds
+//   help                                  command summary
+//   quit                                  exit
 //
 // Lines that are empty or start with '#' are ignored.
 #include <unistd.h>
 
-#include <cerrno>
 #include <cstdio>
-#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "function_table.h"
+#include "registry.h"
 
 namespace {
 
-// The function bodies the table can point at. C++ cannot define new ones at
-// runtime, so `add` picks one of these by kind.
-std::uint64_t Double(std::uint64_t x) { return x * 2; }
-std::uint64_t Increment(std::uint64_t x) { return x + 1; }
-std::uint64_t Square(std::uint64_t x) { return x * x; }
-std::uint64_t Identity(std::uint64_t x) { return x; }
-
-struct Kind {
-    const char* name;
-    ft::Func fn;
-};
-
-const Kind kKinds[] = {
-    {"double", &Double},
-    {"increment", &Increment},
-    {"square", &Square},
-    {"identity", &Identity},
-};
-
-ft::Func FindKind(const std::string& name) {
-    for (const Kind& k : kKinds) {
-        if (name == k.name) return k.fn;
-    }
-    return nullptr;
-}
-
-// Parses an unsigned integer. Returns false on anything that is not one.
 bool ParseU64(const std::string& s, std::uint64_t* out) {
     if (s.empty()) return false;
     for (char c : s) {
         if (c < '0' || c > '9') return false;
     }
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long v = std::strtoull(s.c_str(), &end, 10);
-    if (errno != 0 || end == nullptr || *end != '\0') return false;
-    *out = static_cast<std::uint64_t>(v);
+    *out = std::strtoull(s.c_str(), nullptr, 10);
     return true;
 }
 
 void PrintHelp() {
     std::printf(
         "commands:\n"
-        "  add <kind> [name]           add a function, prints its cookie\n"
+        "  add <kind> [k=v ...]        add a function, prints its cookie\n"
+        "  load <file>                 add every row of an external source\n"
         "  del <cookie>                delete a function\n"
         "  run <cookie> <x> [guard]    run f(x), optionally only if guard is present\n"
         "  list                        list the table\n"
-        "  kinds                       list addable function kinds\n"
+        "  kinds                       list the registered kinds\n"
         "  help                        this text\n"
         "  quit                        exit\n");
 }
 
-void PrintKinds() {
-    std::printf("kinds:");
-    for (const Kind& k : kKinds) std::printf(" %s", k.name);
-    std::printf("\n");
+void PrintKinds(const ft::Registry& registry) {
+    for (const std::string& kind : registry.Kinds()) {
+        std::printf("  %-10s %s\n", kind.c_str(), registry.HelpFor(kind).c_str());
+    }
 }
 
 void PrintResult(const ft::Result& r) {
@@ -93,8 +65,8 @@ void PrintResult(const ft::Result& r) {
 }
 
 // Handles one command line. Returns false when asked to quit.
-bool Dispatch(ft::FunctionTable& table, const std::string& line,
-              std::vector<ft::Cookie>& order) {
+bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
+              const std::string& line, std::vector<ft::Cookie>& order) {
     std::istringstream in(line);
     std::string cmd;
     if (!(in >> cmd)) return true;  // blank line
@@ -105,22 +77,47 @@ bool Dispatch(ft::FunctionTable& table, const std::string& line,
     if (cmd == "help") {
         PrintHelp();
     } else if (cmd == "kinds") {
-        PrintKinds();
+        PrintKinds(registry);
     } else if (cmd == "add") {
-        std::string kind, name;
+        // Everything after the command is one row: "translate table_id=7 name=tr7".
+        std::string kind, rest, token;
         if (!(in >> kind)) {
-            std::printf("error usage: add <kind> [name]\n");
+            std::printf("error usage: add <kind> [k=v ...]\n");
             return true;
         }
-        in >> name;  // optional
-        ft::Func fn = FindKind(kind);
-        if (fn == nullptr) {
-            std::printf("error unknown kind '%s'\n", kind.c_str());
+        rest = "kind=" + kind;
+        while (in >> token) rest += " " + token;
+
+        ft::FunctionSpec spec;
+        std::string error;
+        if (!ft::ParseSpecLine(rest, &spec, &error)) {
+            std::printf("error %s\n", error.c_str());
             return true;
         }
-        const ft::Cookie c = table.Add(fn, name.empty() ? kind : name);
+        const ft::Cookie c = registry.Instantiate(spec, &table, &error);
+        if (c == ft::kNoCookie) {
+            std::printf("error %s\n", error.c_str());
+            return true;
+        }
         order.push_back(c);
-        std::printf("ok cookie %llu\n", static_cast<unsigned long long>(c));
+        std::printf("ok cookie %llu %s\n", static_cast<unsigned long long>(c),
+                    table.NameOf(c).c_str());
+    } else if (cmd == "load") {
+        std::string path;
+        if (!(in >> path)) {
+            std::printf("error usage: load <file>\n");
+            return true;
+        }
+        const ft::LoadReport report = ft::LoadSpecsFromFile(path, registry, &table);
+        for (ft::Cookie c : report.cookies) {
+            order.push_back(c);
+            std::printf("ok cookie %llu %s\n", static_cast<unsigned long long>(c),
+                        table.NameOf(c).c_str());
+        }
+        for (const std::string& e : report.errors) {
+            std::printf("error %s\n", e.c_str());
+        }
+        std::printf("ok loaded %zu of %zu rows\n", report.added, report.rows_read);
     } else if (cmd == "del" || cmd == "delete") {
         std::string arg;
         std::uint64_t cookie = 0;
@@ -161,14 +158,26 @@ bool Dispatch(ft::FunctionTable& table, const std::string& line,
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const ft::Registry registry = ft::BuiltinRegistry();
     ft::FunctionTable table;
     std::vector<ft::Cookie> order;  // insertion order, for stable listing
 
-    const bool interactive = isatty(fileno(stdin)) != 0;
-    if (interactive) {
-        std::printf("function table. type 'help' for commands.\n");
+    // An external source named on the command line is loaded before the first
+    // command, so the table can start populated: table_demo data/functions.db
+    for (int i = 1; i < argc; ++i) {
+        const ft::LoadReport report = ft::LoadSpecsFromFile(argv[i], registry, &table);
+        for (ft::Cookie c : report.cookies) {
+            order.push_back(c);
+            std::printf("ok cookie %llu %s\n", static_cast<unsigned long long>(c),
+                        table.NameOf(c).c_str());
+        }
+        for (const std::string& e : report.errors) std::printf("error %s\n", e.c_str());
+        std::printf("ok loaded %zu of %zu rows\n", report.added, report.rows_read);
     }
+
+    const bool interactive = isatty(fileno(stdin)) != 0;
+    if (interactive) std::printf("function table. type 'help' for commands.\n");
 
     std::string line;
     while (true) {
@@ -177,7 +186,7 @@ int main() {
             std::fflush(stdout);
         }
         if (!std::getline(std::cin, line)) break;
-        if (!Dispatch(table, line, order)) break;
+        if (!Dispatch(registry, table, line, order)) break;
     }
     return 0;
 }

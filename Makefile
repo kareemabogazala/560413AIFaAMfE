@@ -3,9 +3,9 @@ CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2 -pthread
 
 BUILD := build
 LIB   := src/function_table.cpp src/registry.cpp src/pipeline.cpp src/cache.cpp \
-         src/controller.cpp src/traffic.cpp
+         src/controller.cpp src/traffic.cpp src/json.cpp src/experiment.cpp
 HDRS  := src/function_table.h src/registry.h src/pipeline.h src/cache.h \
-         src/controller.h src/traffic.h
+         src/controller.h src/traffic.h src/json.h src/experiment.h
 BIN   := $(BUILD)/table_demo
 TESTS := $(BUILD)/scale_tests $(BUILD)/pipeline_tests $(BUILD)/cache_tests \
          $(BUILD)/revalidator_tests $(BUILD)/controller_tests

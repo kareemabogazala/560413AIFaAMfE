@@ -20,7 +20,14 @@ std::uint64_t Mix(std::uint64_t x) {
 std::uint64_t TrafficKey(const TrafficConfig& config, std::size_t thread,
                          std::uint64_t index) {
     const std::uint64_t keyspace = config.keyspace == 0 ? 1 : config.keyspace;
-    return Mix(config.seed ^ (static_cast<std::uint64_t>(thread) << 32) ^ index) % keyspace;
+    // The seed is mixed first and the index added, not xor-ed in. Xor-ing the
+    // index with the seed makes two seeds permutations of one another: over a
+    // run of indices, seed 1 and seed 2 draw the same multiset of keys in a
+    // different order, so a checksum cannot tell them apart. Adding after the
+    // mix gives each seed its own unrelated stream.
+    const std::uint64_t stream =
+        Mix(config.seed ^ (static_cast<std::uint64_t>(thread + 1) * 0x9e3779b97f4a7c15ull));
+    return Mix(stream + index) % keyspace;
 }
 
 void TrafficSource::Start() {

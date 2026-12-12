@@ -314,6 +314,11 @@ class Datapath {
     const RevalidationReport& last_report() const { return last_report_; }
     std::uint64_t sweeps() const { return sweeps_; }
 
+    // Everything every sweep has found, whatever the policy. The background
+    // thread keeps its own stats, but an inline sweep belongs to nobody, so
+    // the totals live here.
+    RevalidationReport totals() const;
+
   private:
     friend class Revalidator;
 
@@ -329,6 +334,7 @@ class Datapath {
     RevalidationPolicy policy_ = RevalidationPolicy::OnChange;
     bool caching_ = true;
     RevalidationReport last_report_;
+    RevalidationReport totals_;
     std::uint64_t sweeps_ = 0;
 
     // Guards everything above. The background revalidator walks the pipeline

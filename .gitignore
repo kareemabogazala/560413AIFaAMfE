@@ -9,3 +9,8 @@ build/
 
 # Editor and OS cruft
 .DS_Store
+
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

@@ -1,0 +1,21 @@
+{
+  "workload": {
+    "seed": 1,
+    "keyspace": 500,
+    "lookups": 200000
+  },
+  "system": {
+    "rules": 2000,
+    "tables": 1,
+    "latency_sample_every": 16,
+    "memory_budget_bytes": 2000000
+  },
+  "tuning": {
+    "cache_capacity": 1024,
+    "policy": "background",
+    "interval_ms": 20,
+    "bundle_size": 100,
+    "churn_changes": 200,
+    "churn_bundles": 20
+  }
+}

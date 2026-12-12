@@ -57,6 +57,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -65,7 +66,9 @@
 
 #include "cache.h"
 #include "controller.h"
+#include "experiment.h"
 #include "function_table.h"
+#include "json.h"
 #include "pipeline.h"
 #include "registry.h"
 #include "traffic.h"
@@ -703,7 +706,56 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
 
 }  // namespace
 
+namespace {
+
+// Reads a whole stream. "-" means stdin, so a config can be piped in.
+bool ReadAll(const std::string& path, std::string* out) {
+    if (path == "-") {
+        std::ostringstream buffer;
+        buffer << std::cin.rdbuf();
+        *out = buffer.str();
+        return true;
+    }
+    std::ifstream in(path);
+    if (!in) return false;
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    *out = buffer.str();
+    return true;
+}
+
+// The machine interface: one config in, one JSON summary out, nothing else on
+// stdout. Exit code 0 if the experiment ran, 1 if it could not.
+int RunOneExperiment(const std::string& path) {
+    std::string text;
+    if (!ReadAll(path, &text)) {
+        json::Value out = json::Value::NewObject();
+        out.Set("ok", false);
+        out.Set("error", "cannot read '" + path + "'");
+        std::printf("%s\n", out.Dump().c_str());
+        return 1;
+    }
+    const json::Value result = ft::RunExperimentFromJson(text);
+    std::printf("%s\n", result.Dump().c_str());
+    return result["ok"].AsBool() ? 0 : 1;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
+    // --run <file|-> is the machine interface. Everything else is the
+    // interactive command loop.
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--run") {
+            if (i + 1 >= argc) {
+                std::printf("{\"ok\": false, \"error\": \"--run needs a file or -\"}\n");
+                return 1;
+            }
+            return RunOneExperiment(argv[i + 1]);
+        }
+    }
+
     const ft::Registry registry = ft::BuiltinRegistry();
     ft::FunctionTable table;
     ft::Pipeline pipeline;

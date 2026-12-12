@@ -395,7 +395,18 @@ RevalidationReport Datapath::RevalidateImpl(bool all, TableId table) {
     report.millis =
         std::chrono::duration<double, std::milli>(Clock::now() - start_time).count();
     last_report_ = report;
+    totals_.checked += report.checked;
+    totals_.confirmed += report.confirmed;
+    totals_.repaired += report.repaired;
+    totals_.dropped += report.dropped;
+    totals_.skipped += report.skipped;
+    totals_.millis += report.millis;
     return report;
+}
+
+RevalidationReport Datapath::totals() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return totals_;
 }
 
 // --- Revalidator: the background thread -------------------------------------

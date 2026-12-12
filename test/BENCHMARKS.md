@@ -109,6 +109,67 @@ Note the cache-on column barely moves as the traffic grows tenfold: 17.7 ms for
 100 000 lookups and 22.9 ms for 1 000 000. The misses are the whole cost, and
 there are always exactly 10 000 of them. Everything after that is nearly free.
 
+## What a rule change costs: inline against background
+
+The control-plane side of the trade. 100 rule changes to one table, with 1 000
+cached entries that all walked through it, over a table of 10 000 rules.
+
+| policy | 100 changes | per change | deferred work |
+|---|---|---|---|
+| onchange | 179.5 ms | 1 794.6 us | none |
+| background | 0.7 ms | 7.0 us | one pass, 1.9 ms, 1 000 entries |
+
+Inline revalidation makes a rule change cost one full walk per affected cached
+entry, so installing a rule costs about as much as a thousand lookups. The
+background thread raises a flag instead: 7 us per change, and the 100 flags
+collapse into a single pending mark, so the whole burst is paid once at 1.9 ms.
+That is 179 ms of work against 2.6 ms for the same end state, a factor of about
+69, and it comes entirely from coalescing 100 sweeps into 1.
+
+What it costs is freshness. Between a change and the next pass, a lookup can be
+served the old answer. The interval is the knob: shorter means less staleness
+and more sweeping, longer means the reverse.
+
+Making the datapath thread-safe cost about 2 ns on the hit path, since every
+lookup now takes a mutex: a hit went from 5.4 ns to 7.6 ns, and the 99 percent
+reuse case from 74x to 71x. Worth it for a background sweeper, and small next
+to the hundreds of nanoseconds a walk costs.
+
+## Control plane: bundled against one at a time
+
+The same 1 000 rules installed two ways while two traffic threads run lookups
+against the datapath, under the background policy. The data plane ends up
+identical; what differs is how much revalidation the control plane asks for.
+
+| how | wall clock | per rule | revalidation marks |
+|---|---|---|---|
+| one rule per bundle | 3.052 ms | 3.1 us | 1 001 |
+| bundles of 100 | 0.774 ms | 0.8 us | 10 |
+
+A bundle raises one mark per table it touches, not one per change, so 1 000
+rules in bundles of 100 ask for 10 marks instead of 1 001. Under the inline
+policy the same shape appears as sweeps: 100 changes in a bundle cost one
+sweep, the same 100 one at a time cost 100.
+
+No lookup went unanswered during either run. That is the atomicity property,
+not an accident of timing: a bundle that deletes the only matching rule and
+installs its replacement is applied under one lock, so a reader sees the state
+before or the state after. Applying the same two changes separately makes
+readers see the gap -- a copy of the controller that does exactly that fails
+the test with 2 786 observed holes.
+
+## A limitation worth stating
+
+Datapath uses one mutex, and std::mutex is not fair. Under four reader threads
+in a tight lookup loop, a rule change can wait a long time to acquire it. At
+-O2 this does not show, but the same tests built with the address sanitizer,
+which lengthens every critical section, were still running after twenty-two
+minutes at 99 percent CPU, making progress but starved. Real OVS avoids this
+with RCU on the read side rather than a lock. Nothing here is wrong, but the
+control plane's latency under heavy traffic is bounded by the data plane's
+appetite for the lock, and that is a known cost of this design rather than a
+measured one.
+
 ## What the numbers say
 
 A call costs about **2.6 ns** and that figure does not move between 100 000

@@ -17,15 +17,18 @@
 //   default: 10000 functions, 10 calls each, 10000 rules, reuse 10
 #include <chrono>
 #include <cstdint>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "cache.h"
+#include "controller.h"
 #include "function_table.h"
 #include "pipeline.h"
 #include "registry.h"
+#include "traffic.h"
 
 namespace {
 
@@ -293,6 +296,156 @@ int main(int argc, char** argv) {
     failures += Failures(traffic_stats.hits == kTraffic - kWarm,
                          "every other arrival was a hit");
 
+    // --- phase 8: what a rule change costs under each policy ---------------
+    // The control-plane side of the trade. With a warm cache, an inline sweep
+    // re-walks every entry that touched the changed table before the call
+    // returns. The background thread only raises a flag, and the sweeps that
+    // accumulate are paid once, later, off the control path.
+    const std::size_t kEntries = 1000;
+    const std::size_t kChanges = 100;
+
+    dp.SetCaching(true);
+    dp.cache().SetCapacity(kEntries);
+    dp.cache().Clear();
+    dp.cache().ResetStats();
+    for (std::size_t i = 0; i < kEntries; ++i) dp.Run(i);
+    const std::size_t warmed = dp.cache().Size();
+
+    // Inline: every change sweeps before it returns.
+    dp.SetPolicy(ft::RevalidationPolicy::OnChange);
+    const auto inline_start = Clock::now();
+    for (std::size_t i = 0; i < kChanges; ++i) {
+        ft::Rule r;
+        r.priority = static_cast<std::uint32_t>(200000 + i);
+        r.match = 1000000 + i;  // matches nothing in the traffic
+        r.mask = ~std::uint64_t{0};
+        r.cookie = twice;
+        r.action = ft::Action::Output;
+        dp.AddRule(0, r);
+    }
+    const double inline_ms = MillisSince(inline_start);
+
+    // Background: the same changes, with a long interval so none of them is
+    // swept until asked for.
+    dp.SetRevalidationInterval(std::chrono::seconds(60));
+    dp.SetPolicy(ft::RevalidationPolicy::Background);
+    const auto bg_start = Clock::now();
+    for (std::size_t i = 0; i < kChanges; ++i) {
+        ft::Rule r;
+        r.priority = static_cast<std::uint32_t>(300000 + i);
+        r.match = 2000000 + i;
+        r.mask = ~std::uint64_t{0};
+        r.cookie = twice;
+        r.action = ft::Action::Output;
+        dp.AddRule(0, r);
+    }
+    const double bg_ms = MillisSince(bg_start);
+    const ft::Revalidator::Stats marks = dp.revalidator()->stats();
+
+    const auto sweep_start = Clock::now();
+    dp.revalidator()->WaitIdle();
+    const double sweep_ms = MillisSince(sweep_start);
+    const ft::Revalidator::Stats swept = dp.revalidator()->stats();
+    dp.SetPolicy(ft::RevalidationPolicy::Manual);  // stops the thread
+
+    failures += Failures(marks.marks == kChanges, "every change marked the table");
+    failures += Failures(marks.coalesced == kChanges - 1,
+                         "all but the first change coalesced into one flag");
+    failures += Failures(marks.passes == 0, "no sweep ran during the burst");
+    failures += Failures(swept.passes == 1, "the whole burst cost one pass");
+    failures += Failures(swept.checked == warmed, "the pass re-walked every entry once");
+
+    // --- phase 9: bundled against one-at-a-time, with traffic running ------
+    // The control plane under load. The same 1000 rules are installed two
+    // ways while traffic runs against the datapath: one rule per bundle, and
+    // then in bundles of 100. The data plane is the same in both; what
+    // changes is how many revalidation passes the control plane asks for.
+    const std::size_t kInstall = 1000;
+    const std::size_t kBundleSize = 100;
+
+    ft::Pipeline cpipe;
+    ft::FunctionTable cfns;
+    ft::FunctionSpec cspec;
+    cspec.kind = "scale";
+    cspec.name = "twice";
+    cspec.params.Set("factor", "2");
+    std::string cerr;
+    const ft::Cookie ctwice = ft::BuiltinRegistry().Instantiate(cspec, &cfns, &cerr);
+
+    ft::Datapath cdp(&cfns, &cpipe, 2048);
+    ft::Controller ctl(&cdp, &cfns, &cpipe, "bench");
+    ft::Controller::Context cctx;
+    cctx.cache_capacity = 2048;
+    cctx.policy = ft::RevalidationPolicy::Background;
+    cctx.interval = std::chrono::milliseconds(5);
+    ctl.Init(cctx);
+
+    ft::Rule floor_rule;
+    floor_rule.priority = 1;
+    floor_rule.match = 0;
+    floor_rule.mask = 0;
+    floor_rule.cookie = ctwice;
+    floor_rule.action = ft::Action::Output;
+    ctl.AddRule(0, floor_rule);
+
+    ft::TrafficConfig tconfig;
+    tconfig.seed = 99;
+    tconfig.keyspace = 2000;
+    tconfig.threads = 2;
+
+    // One rule per bundle.
+    ft::TrafficSource traffic_single(&cdp, tconfig);
+    traffic_single.Start();
+    const auto single_start = Clock::now();
+    for (std::size_t i = 0; i < kInstall; ++i) {
+        ft::Rule r = floor_rule;
+        r.priority = static_cast<std::uint32_t>(1000 + i);
+        r.match = 100000 + i;
+        r.mask = ~std::uint64_t{0};
+        ctl.AddRule(0, r);
+    }
+    const double single_ms = MillisSince(single_start);
+    traffic_single.Stop();
+    const ft::TrafficStats single_traffic = traffic_single.stats();
+    const ft::Revalidator::Stats single_marks = cdp.revalidator()->stats();
+
+    // The same number of rules, in bundles.
+    ft::TrafficSource traffic_bundled(&cdp, tconfig);
+    traffic_bundled.Start();
+    const auto bundled_start = Clock::now();
+    for (std::size_t i = 0; i < kInstall; i += kBundleSize) {
+        const ft::BundleId b = ctl.OpenBundle();
+        std::string error;
+        for (std::size_t k = 0; k < kBundleSize; ++k) {
+            ft::Rule r = floor_rule;
+            r.priority = static_cast<std::uint32_t>(50000 + i + k);
+            r.match = 500000 + i + k;
+            r.mask = ~std::uint64_t{0};
+            ctl.StageAdd(b, 0, r, &error);
+        }
+        ctl.Commit(b);
+    }
+    const double bundled_ms = MillisSince(bundled_start);
+    traffic_bundled.Stop();
+    const ft::TrafficStats bundled_traffic = traffic_bundled.stats();
+    const ft::Revalidator::Stats bundled_marks = cdp.revalidator()->stats();
+
+    const std::uint64_t single_mark_count = single_marks.marks;
+    const std::uint64_t bundled_mark_count = bundled_marks.marks - single_marks.marks;
+
+    ft::Controller::Context cstop = cctx;
+    cstop.policy = ft::RevalidationPolicy::Manual;
+    ctl.Init(cstop);
+
+    failures += Failures(cpipe.RuleCount() == 2 * kInstall + 1,
+                         "every rule was installed, both ways");
+    failures += Failures(single_traffic.failed == 0,
+                         "no lookup went unanswered during single installs");
+    failures += Failures(bundled_traffic.failed == 0,
+                         "no lookup went unanswered during bundled installs");
+    failures += Failures(bundled_mark_count < single_mark_count,
+                         "bundling asks for fewer revalidation marks");
+
     // --- report ------------------------------------------------------------
     const double ns_per_call = expected_calls == 0 ? 0.0
                              : run_ms * 1e6 / static_cast<double>(expected_calls);
@@ -347,6 +500,32 @@ int main(int argc, char** argv) {
                 uncached_ms, ns_uncached);
     std::printf("  speedup   %10.1fx\n",
                 cached_ms == 0.0 ? 0.0 : uncached_ms / cached_ms);
+
+    std::printf("\nrule change cost: %zu changes, %zu cached entries, table of %zu rules\n",
+                kChanges, warmed, kRules);
+    std::printf("  onchange   %9.3f ms   (%9.1f us per change, sweeps inline)\n",
+                inline_ms, inline_ms * 1000.0 / static_cast<double>(kChanges));
+    std::printf("  background %9.3f ms   (%9.1f us per change, flag only)\n",
+                bg_ms, bg_ms * 1000.0 / static_cast<double>(kChanges));
+    std::printf("  deferred sweep %5.3f ms   (one pass, %llu entries, %llu marks "
+                "coalesced)\n", sweep_ms,
+                static_cast<unsigned long long>(swept.checked),
+                static_cast<unsigned long long>(marks.coalesced));
+
+    std::printf("\ncontrol plane: %zu rules installed with traffic running\n", kInstall);
+    std::printf("  one per bundle   %9.3f ms  (%7.1f us per rule, %llu marks), "
+                "traffic %llu lookups, %.1f%% hits\n",
+                single_ms, single_ms * 1000.0 / static_cast<double>(kInstall),
+                static_cast<unsigned long long>(single_mark_count),
+                static_cast<unsigned long long>(single_traffic.lookups),
+                single_traffic.hit_rate() * 100.0);
+    std::printf("  bundles of %-5zu %9.3f ms  (%7.1f us per rule, %llu marks), "
+                "traffic %llu lookups, %.1f%% hits\n",
+                kBundleSize, bundled_ms,
+                bundled_ms * 1000.0 / static_cast<double>(kInstall),
+                static_cast<unsigned long long>(bundled_mark_count),
+                static_cast<unsigned long long>(bundled_traffic.lookups),
+                bundled_traffic.hit_rate() * 100.0);
 
     std::printf("\n  checksum %llu\n", static_cast<unsigned long long>(sink));
 

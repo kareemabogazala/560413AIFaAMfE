@@ -30,8 +30,24 @@
 //   cache                                 cache contents and counters
 //   cache clear | cache size <n>          empty it, or change its capacity
 //   caching on | off                      use the cache, or always walk
-//   policy onchange | manual              revalidate on every rule change, or not
+//   policy onchange | manual | background revalidate inline, never, or on a thread
+//   interval <ms>                         how often the background thread sweeps
+//   revalidator                           background thread counters
 //   revalidate                            sweep every cached entry now
+//   wait                                  block until the background sweep is done
+//
+// Rule changes go through a controller, which can group them into a bundle:
+// applied together or not at all, and one revalidation pass per bundle however
+// many changes it carries. A traffic source can run lookups from its own
+// threads while that happens.
+//
+//   bundle open                           start staging changes
+//   bundle add <k=v ...>                  stage a rule
+//   bundle del <table> <rule>             stage a removal
+//   bundle show | commit | discard        inspect, apply, or throw away
+//   controller                            controller counters
+//   traffic start [keys] [threads]        start lookups in the background
+//   traffic stop | traffic stats          stop it, or read its counters
 //
 //   help                                  command summary
 //   quit                                  exit
@@ -39,16 +55,20 @@
 // Lines that are empty or start with '#' are ignored.
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdio>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "cache.h"
+#include "controller.h"
 #include "function_table.h"
 #include "pipeline.h"
 #include "registry.h"
+#include "traffic.h"
 
 namespace {
 
@@ -79,8 +99,21 @@ void PrintHelp() {
         "  cache clear                 empty it\n"
         "  cache size <n>              set the capacity\n"
         "  caching on|off              use the cache, or always walk\n"
-        "  policy onchange|manual      revalidate on every rule change, or not\n"
+        "  policy onchange|manual|background   inline, never, or on a thread\n"
+        "  interval <ms>               background sweep interval\n"
+        "  revalidator                 background thread counters\n"
         "  revalidate                  sweep every cached entry now\n"
+        "  wait                        block until the background sweep is done\n"
+        "control plane:\n"
+        "  bundle open                 start staging changes\n"
+        "  bundle add <k=v ...>        stage a rule\n"
+        "  bundle del <table> <rule>   stage a removal\n"
+        "  bundle show                 what is staged\n"
+        "  bundle commit               apply all of it, or none of it\n"
+        "  bundle discard              throw the staged changes away\n"
+        "  controller                  controller counters\n"
+        "  traffic start [keys] [thr]  run lookups in the background\n"
+        "  traffic stop|stats          stop it, or read its counters\n"
         "  help                        this text\n"
         "  quit                        exit\n"
         "numbers may be decimal or 0x hex; mask=0 is a wildcard\n");
@@ -138,11 +171,13 @@ void PrintRevalidation(const ft::RevalidationReport& r) {
 }
 
 void PrintCache(const ft::Datapath& dp) {
-    const ft::PathCache& c = dp.cache();
-    const ft::CacheStats& s = c.stats();
+    // A snapshot, not the live cache: the background thread may be rewriting
+    // entries while this prints.
+    const ft::Datapath::Snapshot snap = dp.TakeSnapshot();
+    const ft::CacheStats& s = snap.stats;
     std::printf("cache %s, %zu of %zu entries, policy %s\n",
-                dp.caching() ? "on" : "off", c.Size(), c.capacity(),
-                dp.policy() == ft::RevalidationPolicy::OnChange ? "onchange" : "manual");
+                dp.caching() ? "on" : "off", snap.size, snap.capacity,
+                ft::ToString(dp.policy()));
     std::printf("  hits %llu, misses %llu, hit rate %.1f%%\n",
                 static_cast<unsigned long long>(s.hits),
                 static_cast<unsigned long long>(s.misses), s.hit_rate() * 100.0);
@@ -151,7 +186,7 @@ void PrintCache(const ft::Datapath& dp) {
                 static_cast<unsigned long long>(s.evictions),
                 static_cast<unsigned long long>(s.invalidations),
                 static_cast<unsigned long long>(dp.sweeps()));
-    for (const ft::PathCache::Entry& e : c.entries()) {
+    for (const ft::PathCache::Entry& e : snap.entries) {
         std::printf("  %llu from table %u -> %llu via",
                     static_cast<unsigned long long>(e.input), e.start,
                     static_cast<unsigned long long>(e.output));
@@ -161,6 +196,85 @@ void PrintCache(const ft::Datapath& dp) {
         }
         std::printf("\n");
     }
+}
+
+void PrintRevalidator(const ft::Datapath& dp) {
+    const ft::Revalidator* r = dp.revalidator();
+    if (r == nullptr) {
+        std::printf("no background revalidator (policy %s)\n",
+                    ft::ToString(dp.policy()));
+        return;
+    }
+    const ft::Revalidator::Stats s = r->stats();
+    std::printf("background revalidator: %s, interval %lld ms\n",
+                r->running() ? "running" : "stopped",
+                static_cast<long long>(r->interval().count()));
+    std::printf("  marks %llu, coalesced %llu, pending %zu\n",
+                static_cast<unsigned long long>(s.marks),
+                static_cast<unsigned long long>(s.coalesced), s.pending);
+    std::printf("  wakeups %llu (%llu idle), passes %llu, table sweeps %llu\n",
+                static_cast<unsigned long long>(s.wakeups),
+                static_cast<unsigned long long>(s.idle_wakeups),
+                static_cast<unsigned long long>(s.passes),
+                static_cast<unsigned long long>(s.tables_swept));
+    std::printf("  checked %llu, confirmed %llu, repaired %llu, dropped %llu\n",
+                static_cast<unsigned long long>(s.checked),
+                static_cast<unsigned long long>(s.confirmed),
+                static_cast<unsigned long long>(s.repaired),
+                static_cast<unsigned long long>(s.dropped));
+}
+
+void PrintCommit(const ft::CommitReport& r) {
+    if (!r.ok) {
+        std::printf("error bundle %llu rejected: %s (nothing applied)\n",
+                    static_cast<unsigned long long>(r.bundle), r.error.c_str());
+        return;
+    }
+    std::printf("ok bundle %llu committed: %zu change(s), %zu table(s), %.3f ms\n",
+                static_cast<unsigned long long>(r.bundle), r.applied, r.tables.size(),
+                r.millis);
+    if (!r.added.empty()) {
+        std::printf("   rules");
+        for (const ft::RuleId id : r.added) {
+            std::printf(" %llu", static_cast<unsigned long long>(id));
+        }
+        std::printf("\n");
+    }
+    if (r.swept_inline) PrintRevalidation(r.sweep);
+}
+
+void PrintController(const ft::Controller& ctl) {
+    const ft::Controller::Stats s = ctl.stats();
+    std::printf("controller '%s': %zu rule(s) in %zu table(s)\n", ctl.name().c_str(),
+                ctl.RuleCount(), ctl.Tables().size());
+    std::printf("  bundles opened %llu, committed %llu, rejected %llu, discarded %llu\n",
+                static_cast<unsigned long long>(s.bundles_opened),
+                static_cast<unsigned long long>(s.bundles_committed),
+                static_cast<unsigned long long>(s.bundles_rejected),
+                static_cast<unsigned long long>(s.bundles_discarded));
+    std::printf("  changes staged %llu, applied %llu (added %llu, deleted %llu)\n",
+                static_cast<unsigned long long>(s.changes_staged),
+                static_cast<unsigned long long>(s.changes_applied),
+                static_cast<unsigned long long>(s.rules_added),
+                static_cast<unsigned long long>(s.rules_deleted));
+    const std::vector<ft::BundleId> open = ctl.OpenBundles();
+    for (const ft::BundleId b : open) {
+        std::printf("  bundle %llu open, %zu staged\n",
+                    static_cast<unsigned long long>(b), ctl.StagedCount(b));
+    }
+}
+
+void PrintTraffic(const ft::TrafficStats& s, const ft::TrafficConfig& c) {
+    std::printf("traffic: seed %llu, %llu keys, %zu thread(s)\n",
+                static_cast<unsigned long long>(c.seed),
+                static_cast<unsigned long long>(c.keyspace), c.threads);
+    std::printf("  %llu lookups, %llu hits, %llu misses, %llu failed, %.1f%% hit rate\n",
+                static_cast<unsigned long long>(s.lookups),
+                static_cast<unsigned long long>(s.hits),
+                static_cast<unsigned long long>(s.misses),
+                static_cast<unsigned long long>(s.failed), s.hit_rate() * 100.0);
+    std::printf("  %.3f ms, %.0f lookups/s, %.1f ns each\n", s.millis, s.per_second(),
+                s.ns_per_lookup());
 }
 
 // A rule's fn= may be a function name or a cookie number.
@@ -173,8 +287,15 @@ ft::Cookie ResolveFunction(const ft::FunctionTable& table, const std::string& te
 }
 
 // Handles one command line. Returns false when asked to quit.
+struct Session {
+    ft::BundleId bundle = ft::kNoBundle;  // the bundle being staged, if any
+    ft::TrafficConfig traffic;
+    std::unique_ptr<ft::TrafficSource> source;
+};
+
 bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
-              ft::Pipeline& pipeline, ft::Datapath& dp, const std::string& line,
+              ft::Pipeline& pipeline, ft::Datapath& dp, ft::Controller& ctl,
+              Session& session, const std::string& line,
               std::vector<ft::Cookie>& order) {
     std::istringstream in(line);
     std::string cmd;
@@ -281,11 +402,14 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
         rule.cookie = cookie;
         rule.action = spec.has_goto ? ft::Action::Goto : ft::Action::Output;
         rule.next_table = spec.next_table;
-        ft::RevalidationReport report;
-        const ft::RuleId id = dp.AddRule(spec.table, rule, &report);
+        const ft::CommitReport commit = ctl.AddRule(spec.table, rule);
+        if (!commit.ok) {
+            std::printf("error %s\n", commit.error.c_str());
+            return true;
+        }
         std::printf("ok rule %llu in table %u\n",
-                    static_cast<unsigned long long>(id), spec.table);
-        PrintRevalidation(report);
+                    static_cast<unsigned long long>(commit.added.front()), spec.table);
+        if (commit.swept_inline) PrintRevalidation(commit.sweep);
     } else if (cmd == "rules") {
         std::string arg;
         if (in >> arg) {
@@ -321,14 +445,15 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
             std::printf("error NoSuchTable\n");
             return true;
         }
-        ft::RevalidationReport report;
-        if (dp.RemoveRule(static_cast<ft::TableId>(tid), rid, &report)) {
+        const ft::CommitReport commit =
+            ctl.DeleteRule(static_cast<ft::TableId>(tid), rid);
+        if (commit.ok) {
             std::printf("ok deleted rule %llu from table %llu\n",
                         static_cast<unsigned long long>(rid),
                         static_cast<unsigned long long>(tid));
-            PrintRevalidation(report);
+            if (commit.swept_inline) PrintRevalidation(commit.sweep);
         } else {
-            std::printf("error NotFound\n");
+            std::printf("error %s\n", commit.error.c_str());
         }
     } else if (cmd == "tables") {
         std::printf("%zu table(s)\n", pipeline.TableCount());
@@ -408,18 +533,168 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
         std::printf("ok caching %s\n", what.c_str());
     } else if (cmd == "policy") {
         std::string what;
-        if (!(in >> what) || (what != "onchange" && what != "manual")) {
-            std::printf("error usage: policy onchange|manual\n");
+        if (!(in >> what)) {
+            std::printf("error usage: policy onchange|manual|background\n");
             return true;
         }
-        dp.SetPolicy(what == "onchange" ? ft::RevalidationPolicy::OnChange
-                                        : ft::RevalidationPolicy::Manual);
+        if (what == "onchange") {
+            dp.SetPolicy(ft::RevalidationPolicy::OnChange);
+        } else if (what == "manual") {
+            dp.SetPolicy(ft::RevalidationPolicy::Manual);
+        } else if (what == "background") {
+            dp.SetPolicy(ft::RevalidationPolicy::Background);
+        } else {
+            std::printf("error usage: policy onchange|manual|background\n");
+            return true;
+        }
         std::printf("ok policy %s\n", what.c_str());
+    } else if (cmd == "interval") {
+        std::string arg;
+        std::uint64_t ms = 0;
+        if (!(in >> arg) || !ParseU64(arg, &ms)) {
+            std::printf("error usage: interval <ms>\n");
+            return true;
+        }
+        dp.SetRevalidationInterval(std::chrono::milliseconds(ms));
+        std::printf("ok interval %llu ms\n", static_cast<unsigned long long>(ms));
+    } else if (cmd == "revalidator") {
+        PrintRevalidator(dp);
+    } else if (cmd == "wait") {
+        if (dp.revalidator() == nullptr) {
+            std::printf("error no background revalidator\n");
+            return true;
+        }
+        dp.revalidator()->WaitIdle();
+        std::printf("ok swept\n");
+        PrintRevalidator(dp);
     } else if (cmd == "revalidate") {
         const ft::RevalidationReport r = dp.Revalidate();
         std::printf("ok swept %llu entr(ies)\n",
                     static_cast<unsigned long long>(r.checked));
         PrintRevalidation(r);
+    } else if (cmd == "bundle") {
+        std::string what;
+        if (!(in >> what)) {
+            std::printf("error usage: bundle open|add|del|show|commit|discard\n");
+            return true;
+        }
+        if (what == "open") {
+            if (session.bundle != ft::kNoBundle) {
+                std::printf("error bundle %llu is already open (commit or discard it)\n",
+                            static_cast<unsigned long long>(session.bundle));
+                return true;
+            }
+            session.bundle = ctl.OpenBundle();
+            std::printf("ok bundle %llu open\n",
+                        static_cast<unsigned long long>(session.bundle));
+        } else if (what == "add" || what == "del" || what == "show" ||
+                   what == "commit" || what == "discard") {
+            if (session.bundle == ft::kNoBundle) {
+                std::printf("error no open bundle (try: bundle open)\n");
+                return true;
+            }
+            if (what == "add") {
+                std::string rest, token;
+                while (in >> token) rest += (rest.empty() ? "" : " ") + token;
+                ft::RuleSpec spec;
+                std::string error;
+                if (!ft::ParseRuleLine(rest, &spec, &error)) {
+                    std::printf("error %s\n", error.c_str());
+                    return true;
+                }
+                if (!ctl.StageAddByName(session.bundle, spec.table, spec.priority,
+                                        spec.match, spec.mask, spec.function_name,
+                                        spec.has_goto, spec.next_table, &error)) {
+                    std::printf("error %s\n", error.c_str());
+                    return true;
+                }
+                std::printf("ok staged, %zu change(s) in bundle %llu\n",
+                            ctl.StagedCount(session.bundle),
+                            static_cast<unsigned long long>(session.bundle));
+            } else if (what == "del") {
+                std::string a, b;
+                std::uint64_t tid = 0, rid = 0;
+                if (!(in >> a >> b) || !ParseU64(a, &tid) || !ParseU64(b, &rid)) {
+                    std::printf("error usage: bundle del <table> <rule>\n");
+                    return true;
+                }
+                std::string error;
+                if (!ctl.StageDelete(session.bundle, static_cast<ft::TableId>(tid), rid,
+                                     &error)) {
+                    std::printf("error %s\n", error.c_str());
+                    return true;
+                }
+                std::printf("ok staged, %zu change(s) in bundle %llu\n",
+                            ctl.StagedCount(session.bundle),
+                            static_cast<unsigned long long>(session.bundle));
+            } else if (what == "show") {
+                const std::vector<ft::Datapath::Change> staged =
+                    ctl.Staged(session.bundle);
+                std::printf("bundle %llu, %zu change(s)\n",
+                            static_cast<unsigned long long>(session.bundle),
+                            staged.size());
+                for (const ft::Datapath::Change& c : staged) {
+                    if (c.kind == ft::Datapath::Change::Kind::Add) {
+                        std::printf("  add table %u %s\n", c.table,
+                                    c.rule.ToString().c_str());
+                    } else {
+                        std::printf("  delete table %u rule %llu\n", c.table,
+                                    static_cast<unsigned long long>(c.rule_id));
+                    }
+                }
+            } else if (what == "commit") {
+                PrintCommit(ctl.Commit(session.bundle));
+                session.bundle = ft::kNoBundle;
+            } else {
+                ctl.DiscardBundle(session.bundle);
+                std::printf("ok bundle %llu discarded, nothing applied\n",
+                            static_cast<unsigned long long>(session.bundle));
+                session.bundle = ft::kNoBundle;
+            }
+        } else {
+            std::printf("error usage: bundle open|add|del|show|commit|discard\n");
+        }
+    } else if (cmd == "controller") {
+        PrintController(ctl);
+    } else if (cmd == "traffic") {
+        std::string what;
+        if (!(in >> what)) {
+            std::printf("error usage: traffic start|stop|stats\n");
+            return true;
+        }
+        if (what == "start") {
+            if (session.source && session.source->running()) {
+                std::printf("error traffic is already running\n");
+                return true;
+            }
+            std::string a, b;
+            std::uint64_t keys = 0, threads = 0;
+            if (in >> a && ParseU64(a, &keys) && keys > 0) session.traffic.keyspace = keys;
+            if (in >> b && ParseU64(b, &threads) && threads > 0) {
+                session.traffic.threads = static_cast<std::size_t>(threads);
+            }
+            session.source.reset(new ft::TrafficSource(&dp, session.traffic));
+            session.source->Start();
+            std::printf("ok traffic started: %llu keys, %zu thread(s), seed %llu\n",
+                        static_cast<unsigned long long>(session.traffic.keyspace),
+                        session.traffic.threads,
+                        static_cast<unsigned long long>(session.traffic.seed));
+        } else if (what == "stop") {
+            if (!session.source) {
+                std::printf("error traffic is not running\n");
+                return true;
+            }
+            session.source->Stop();
+            PrintTraffic(session.source->stats(), session.traffic);
+        } else if (what == "stats") {
+            if (!session.source) {
+                std::printf("error traffic has not been started\n");
+                return true;
+            }
+            PrintTraffic(session.source->stats(), session.traffic);
+        } else {
+            std::printf("error usage: traffic start|stop|stats\n");
+        }
     } else {
         std::printf("error unknown command '%s' (try: help)\n", cmd.c_str());
     }
@@ -433,6 +708,8 @@ int main(int argc, char** argv) {
     ft::FunctionTable table;
     ft::Pipeline pipeline;
     ft::Datapath dp(&table, &pipeline, 1024);
+    ft::Controller ctl(&dp, &table, &pipeline, "cli");
+    Session session;
     std::vector<ft::Cookie> order;  // insertion order, for stable listing
 
     // Sources named on the command line are loaded before the first command, so
@@ -476,7 +753,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         if (!std::getline(std::cin, line)) break;
-        if (!Dispatch(registry, table, pipeline, dp, line, order)) break;
+        if (!Dispatch(registry, table, pipeline, dp, ctl, session, line, order)) break;
     }
     return 0;
 }

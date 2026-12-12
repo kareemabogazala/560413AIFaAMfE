@@ -23,6 +23,16 @@
 //   loadrules <file>                      install every rule of a file
 //   walk <x> [table]                      walk the pipeline, printing the path
 //
+// In front of the pipeline sits a cache of whole paths, and a revalidator that
+// re-checks cached answers whenever a rule changes.
+//
+//   lookup <x> [table]                    cache-aware: a hit skips the walk
+//   cache                                 cache contents and counters
+//   cache clear | cache size <n>          empty it, or change its capacity
+//   caching on | off                      use the cache, or always walk
+//   policy onchange | manual              revalidate on every rule change, or not
+//   revalidate                            sweep every cached entry now
+//
 //   help                                  command summary
 //   quit                                  exit
 //
@@ -35,6 +45,7 @@
 #include <string>
 #include <vector>
 
+#include "cache.h"
 #include "function_table.h"
 #include "pipeline.h"
 #include "registry.h"
@@ -62,6 +73,14 @@ void PrintHelp() {
         "  tables                      list the tables\n"
         "  loadrules <file>            install every rule of a file\n"
         "  walk <x> [table]            walk the pipeline from table (default 0)\n"
+        "cache:\n"
+        "  lookup <x> [table]          cache-aware lookup; a hit skips the walk\n"
+        "  cache                       contents and counters\n"
+        "  cache clear                 empty it\n"
+        "  cache size <n>              set the capacity\n"
+        "  caching on|off              use the cache, or always walk\n"
+        "  policy onchange|manual      revalidate on every rule change, or not\n"
+        "  revalidate                  sweep every cached entry now\n"
         "  help                        this text\n"
         "  quit                        exit\n"
         "numbers may be decimal or 0x hex; mask=0 is a wildcard\n");
@@ -107,6 +126,43 @@ void PrintWalk(const ft::FunctionTable& table, const ft::Walk& w) {
     }
 }
 
+void PrintRevalidation(const ft::RevalidationReport& r) {
+    if (r.checked == 0 && r.skipped == 0) return;
+    std::printf("   revalidated: %llu checked, %llu confirmed, %llu repaired, "
+                "%llu dropped, %llu skipped, %.3f ms\n",
+                static_cast<unsigned long long>(r.checked),
+                static_cast<unsigned long long>(r.confirmed),
+                static_cast<unsigned long long>(r.repaired),
+                static_cast<unsigned long long>(r.dropped),
+                static_cast<unsigned long long>(r.skipped), r.millis);
+}
+
+void PrintCache(const ft::Datapath& dp) {
+    const ft::PathCache& c = dp.cache();
+    const ft::CacheStats& s = c.stats();
+    std::printf("cache %s, %zu of %zu entries, policy %s\n",
+                dp.caching() ? "on" : "off", c.Size(), c.capacity(),
+                dp.policy() == ft::RevalidationPolicy::OnChange ? "onchange" : "manual");
+    std::printf("  hits %llu, misses %llu, hit rate %.1f%%\n",
+                static_cast<unsigned long long>(s.hits),
+                static_cast<unsigned long long>(s.misses), s.hit_rate() * 100.0);
+    std::printf("  inserts %llu, evictions %llu, invalidations %llu, sweeps %llu\n",
+                static_cast<unsigned long long>(s.inserts),
+                static_cast<unsigned long long>(s.evictions),
+                static_cast<unsigned long long>(s.invalidations),
+                static_cast<unsigned long long>(dp.sweeps()));
+    for (const ft::PathCache::Entry& e : c.entries()) {
+        std::printf("  %llu from table %u -> %llu via",
+                    static_cast<unsigned long long>(e.input), e.start,
+                    static_cast<unsigned long long>(e.output));
+        for (const ft::PathStep& step : e.path) {
+            std::printf(" t%u/r%llu", step.table,
+                        static_cast<unsigned long long>(step.rule));
+        }
+        std::printf("\n");
+    }
+}
+
 // A rule's fn= may be a function name or a cookie number.
 ft::Cookie ResolveFunction(const ft::FunctionTable& table, const std::string& text) {
     const ft::Cookie by_name = table.FindByName(text);
@@ -118,7 +174,7 @@ ft::Cookie ResolveFunction(const ft::FunctionTable& table, const std::string& te
 
 // Handles one command line. Returns false when asked to quit.
 bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
-              ft::Pipeline& pipeline, const std::string& line,
+              ft::Pipeline& pipeline, ft::Datapath& dp, const std::string& line,
               std::vector<ft::Cookie>& order) {
     std::istringstream in(line);
     std::string cmd;
@@ -225,9 +281,11 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
         rule.cookie = cookie;
         rule.action = spec.has_goto ? ft::Action::Goto : ft::Action::Output;
         rule.next_table = spec.next_table;
-        const ft::RuleId id = pipeline.EnsureTable(spec.table).AddRule(rule);
+        ft::RevalidationReport report;
+        const ft::RuleId id = dp.AddRule(spec.table, rule, &report);
         std::printf("ok rule %llu in table %u\n",
                     static_cast<unsigned long long>(id), spec.table);
+        PrintRevalidation(report);
     } else if (cmd == "rules") {
         std::string arg;
         if (in >> arg) {
@@ -259,13 +317,16 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
             std::printf("error usage: delrule <table> <rule>\n");
             return true;
         }
-        ft::FlowTable* t = pipeline.Mutable(static_cast<ft::TableId>(tid));
-        if (t == nullptr) {
+        if (!pipeline.HasTable(static_cast<ft::TableId>(tid))) {
             std::printf("error NoSuchTable\n");
-        } else if (t->RemoveRule(rid)) {
+            return true;
+        }
+        ft::RevalidationReport report;
+        if (dp.RemoveRule(static_cast<ft::TableId>(tid), rid, &report)) {
             std::printf("ok deleted rule %llu from table %llu\n",
                         static_cast<unsigned long long>(rid),
                         static_cast<unsigned long long>(tid));
+            PrintRevalidation(report);
         } else {
             std::printf("error NotFound\n");
         }
@@ -298,6 +359,67 @@ bool Dispatch(const ft::Registry& registry, ft::FunctionTable& table,
             return true;
         }
         PrintWalk(table, pipeline.Run(table, x, static_cast<ft::TableId>(start)));
+    } else if (cmd == "lookup") {
+        std::string a, b;
+        std::uint64_t x = 0, start = 0;
+        if (!(in >> a) || !ParseU64(a, &x)) {
+            std::printf("error usage: lookup <x> [table]\n");
+            return true;
+        }
+        if (in >> b && !ParseU64(b, &start)) {
+            std::printf("error table must be a number\n");
+            return true;
+        }
+        const ft::Datapath::Lookup r = dp.Run(x, static_cast<ft::TableId>(start));
+        if (r.from_cache) {
+            std::printf("ok %llu (cache hit)\n",
+                        static_cast<unsigned long long>(r.walk.output));
+        } else {
+            PrintWalk(table, r.walk);
+            if (r.walk.ok()) std::printf("   cached\n");
+        }
+    } else if (cmd == "cache") {
+        std::string what;
+        if (!(in >> what)) {
+            PrintCache(dp);
+        } else if (what == "clear") {
+            dp.cache().Clear();
+            std::printf("ok cache cleared\n");
+        } else if (what == "size") {
+            std::string arg;
+            std::uint64_t n = 0;
+            if (!(in >> arg) || !ParseU64(arg, &n)) {
+                std::printf("error usage: cache size <n>\n");
+                return true;
+            }
+            dp.cache().SetCapacity(static_cast<std::size_t>(n));
+            std::printf("ok capacity %llu, %zu entries\n",
+                        static_cast<unsigned long long>(n), dp.cache().Size());
+        } else {
+            std::printf("error usage: cache [clear|size <n>]\n");
+        }
+    } else if (cmd == "caching") {
+        std::string what;
+        if (!(in >> what) || (what != "on" && what != "off")) {
+            std::printf("error usage: caching on|off\n");
+            return true;
+        }
+        dp.SetCaching(what == "on");
+        std::printf("ok caching %s\n", what.c_str());
+    } else if (cmd == "policy") {
+        std::string what;
+        if (!(in >> what) || (what != "onchange" && what != "manual")) {
+            std::printf("error usage: policy onchange|manual\n");
+            return true;
+        }
+        dp.SetPolicy(what == "onchange" ? ft::RevalidationPolicy::OnChange
+                                        : ft::RevalidationPolicy::Manual);
+        std::printf("ok policy %s\n", what.c_str());
+    } else if (cmd == "revalidate") {
+        const ft::RevalidationReport r = dp.Revalidate();
+        std::printf("ok swept %llu entr(ies)\n",
+                    static_cast<unsigned long long>(r.checked));
+        PrintRevalidation(r);
     } else {
         std::printf("error unknown command '%s' (try: help)\n", cmd.c_str());
     }
@@ -310,6 +432,7 @@ int main(int argc, char** argv) {
     const ft::Registry registry = ft::BuiltinRegistry();
     ft::FunctionTable table;
     ft::Pipeline pipeline;
+    ft::Datapath dp(&table, &pipeline, 1024);
     std::vector<ft::Cookie> order;  // insertion order, for stable listing
 
     // Sources named on the command line are loaded before the first command, so
@@ -353,7 +476,7 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         if (!std::getline(std::cin, line)) break;
-        if (!Dispatch(registry, table, pipeline, line, order)) break;
+        if (!Dispatch(registry, table, pipeline, dp, line, order)) break;
     }
     return 0;
 }

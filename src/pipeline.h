@@ -120,6 +120,14 @@ class Pipeline {
     // Returns the table, creating it if it is not there yet.
     FlowTable& EnsureTable(TableId id);
 
+    // Rule changes go through the pipeline, not the table, so it can tell the
+    // cache what moved. Each change bumps the revision and records the table,
+    // which is what the revalidator needs to know which cached paths to check.
+    RuleId AddRule(TableId table, Rule rule);
+    bool RemoveRule(TableId table, RuleId rule);
+
+    std::uint64_t revision() const { return revision_; }
+
     const FlowTable* Find(TableId id) const;
 
     // The table if it exists, else nullptr. Unlike EnsureTable this never
@@ -137,6 +145,7 @@ class Pipeline {
 
   private:
     std::map<TableId, FlowTable> tables_;
+    std::uint64_t revision_ = 0;
 };
 
 // --- the external source ----------------------------------------------------

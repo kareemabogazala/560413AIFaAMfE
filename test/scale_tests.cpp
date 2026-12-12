@@ -8,8 +8,13 @@
 // It then does the same for the pipeline: how lookup cost grows with the
 // number of rules in a table, and what a deep chain of tables costs per walk.
 //
-//   usage: scale_tests [functions] [calls_per_function] [rules]
-//   default: 10000 functions, 10 calls each -> 100000 calls, 10000 rules
+// The last phase is the one that shows what a cache is for: traffic in which
+// each distinct input arrives `reuse` times, so one lookup in `reuse` walks the
+// pipeline and the rest are hits. The same traffic is then replayed with the
+// cache switched off, and the two totals are compared.
+//
+//   usage: scale_tests [functions] [calls_per_function] [rules] [reuse]
+//   default: 10000 functions, 10 calls each, 10000 rules, reuse 10
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "cache.h"
 #include "function_table.h"
 #include "pipeline.h"
 #include "registry.h"
@@ -45,6 +51,10 @@ int main(int argc, char** argv) {
         argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 10;
     const std::size_t kRules =
         argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 10000;
+    // How many times each distinct input arrives. 10 means one miss and nine
+    // hits per input, once the cache is warm.
+    const std::size_t kReuse =
+        argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 10;
 
     const ft::Registry registry = ft::BuiltinRegistry();
     ft::FunctionTable table;
@@ -192,6 +202,97 @@ int main(int argc, char** argv) {
     const double chain_ms = MillisSince(chain_start);
     failures += Failures(chain_wrong == 0, "every deep walk returned its input");
 
+    // --- phase 6: the cache ------------------------------------------------
+    // The same wide table as phase 4, now behind the path cache. A cold lookup
+    // pays the full scan; a warm one is a hash lookup. Both must return the
+    // same answer, which is checked.
+    const std::size_t kWarm = kRules < 10000 ? kRules : 10000;
+    ft::Datapath dp(&fns, &pipeline, kWarm == 0 ? 1 : kWarm);
+
+    std::size_t cache_wrong = 0;
+    const auto cold_start = Clock::now();
+    for (std::size_t i = 0; i < kWarm; ++i) {
+        const ft::Datapath::Lookup r = dp.Run(i);
+        if (!r.walk.ok() || r.from_cache || r.walk.output != static_cast<std::uint64_t>(i) * 2) {
+            ++cache_wrong;
+        }
+        sink += r.walk.output;
+    }
+    const double cold_ms = MillisSince(cold_start);
+
+    const auto warm_start = Clock::now();
+    for (std::size_t i = 0; i < kWarm; ++i) {
+        const ft::Datapath::Lookup r = dp.Run(i);
+        if (!r.from_cache || r.walk.output != static_cast<std::uint64_t>(i) * 2) {
+            ++cache_wrong;
+        }
+        sink += r.walk.output;
+    }
+    const double warm_ms = MillisSince(warm_start);
+
+    failures += Failures(cache_wrong == 0, "every cached lookup matched the full walk");
+    failures += Failures(dp.cache().stats().hits == kWarm, "the second pass was all hits");
+    failures += Failures(dp.cache().stats().evictions == 0, "nothing was evicted");
+
+    // Revalidation: one rule change, with kWarm entries cached that all went
+    // through the table that changed.
+    ft::Rule poke;
+    poke.priority = 100000;  // above every rule phase 4 installed
+    poke.match = 0;
+    poke.mask = ~std::uint64_t{0};  // claims input 0 only
+    poke.cookie = twice;
+    poke.action = ft::Action::Output;
+    ft::RevalidationReport reval;
+    dp.AddRule(0, poke, &reval);
+    failures += Failures(reval.checked == kWarm, "the sweep checked every entry");
+    failures += Failures(reval.repaired == 0, "an identical answer is not a repair");
+
+    // --- phase 7: traffic with reuse ---------------------------------------
+    // kWarm distinct inputs, each arriving kReuse times, interleaved so the
+    // traffic looks like a stream rather than a sorted sweep. With the cache on
+    // the first arrival of each input walks and the rest are hits; with it off
+    // every arrival walks. Same traffic, same checks, both ways.
+    const std::size_t kTraffic = kWarm * kReuse;
+    std::size_t traffic_wrong = 0;
+
+    dp.cache().Clear();
+    dp.cache().ResetStats();
+    dp.SetCaching(true);
+    dp.SetPolicy(ft::RevalidationPolicy::Manual);  // no rules change here
+
+    const auto cached_start = Clock::now();
+    for (std::size_t round = 0; round < kReuse; ++round) {
+        for (std::size_t i = 0; i < kWarm; ++i) {
+            const ft::Datapath::Lookup r = dp.Run(i);
+            if (!r.walk.ok() || r.walk.output != static_cast<std::uint64_t>(i) * 2) {
+                ++traffic_wrong;
+            }
+            sink += r.walk.output;
+        }
+    }
+    const double cached_ms = MillisSince(cached_start);
+    const ft::CacheStats traffic_stats = dp.cache().stats();
+
+    dp.SetCaching(false);  // also clears the cache
+    const auto uncached_start = Clock::now();
+    for (std::size_t round = 0; round < kReuse; ++round) {
+        for (std::size_t i = 0; i < kWarm; ++i) {
+            const ft::Datapath::Lookup r = dp.Run(i);
+            if (!r.walk.ok() || r.from_cache ||
+                r.walk.output != static_cast<std::uint64_t>(i) * 2) {
+                ++traffic_wrong;
+            }
+            sink += r.walk.output;
+        }
+    }
+    const double uncached_ms = MillisSince(uncached_start);
+
+    failures += Failures(traffic_wrong == 0, "every lookup in the traffic was correct");
+    failures += Failures(traffic_stats.misses == kWarm,
+                         "each distinct input missed exactly once");
+    failures += Failures(traffic_stats.hits == kTraffic - kWarm,
+                         "every other arrival was a hit");
+
     // --- report ------------------------------------------------------------
     const double ns_per_call = expected_calls == 0 ? 0.0
                              : run_ms * 1e6 / static_cast<double>(expected_calls);
@@ -216,6 +317,37 @@ int main(int argc, char** argv) {
                 depth, kChainWalks, depth);
     std::printf("  walk    %10.3f ms   (%8.1f ns per walk, %6.1f ns per hop)\n",
                 chain_ms, ns_per_deep, ns_per_deep / static_cast<double>(depth));
+    const double ns_cold = kWarm == 0 ? 0.0 : cold_ms * 1e6 / static_cast<double>(kWarm);
+    const double ns_warm = kWarm == 0 ? 0.0 : warm_ms * 1e6 / static_cast<double>(kWarm);
+    std::printf("\ncache: %zu lookups over a table of %zu rules\n", kWarm, kRules);
+    std::printf("  cold    %10.3f ms   (%8.1f ns per lookup, full walk)\n",
+                cold_ms, ns_cold);
+    std::printf("  warm    %10.3f ms   (%8.1f ns per lookup, cache hit)\n",
+                warm_ms, ns_warm);
+    std::printf("  speedup %10.1fx\n", ns_warm == 0.0 ? 0.0 : ns_cold / ns_warm);
+    std::printf("  revalidate %7.3f ms   (%8.1f ns per entry, %llu checked)\n",
+                reval.millis,
+                reval.checked == 0 ? 0.0
+                                   : reval.millis * 1e6 / static_cast<double>(reval.checked),
+                static_cast<unsigned long long>(reval.checked));
+
+    const double ns_cached = kTraffic == 0 ? 0.0
+                           : cached_ms * 1e6 / static_cast<double>(kTraffic);
+    const double ns_uncached = kTraffic == 0 ? 0.0
+                             : uncached_ms * 1e6 / static_cast<double>(kTraffic);
+    std::printf("\ntraffic: %zu lookups, %zu distinct inputs seen %zu times each,"
+                " table of %zu rules\n", kTraffic, kWarm, kReuse, kRules);
+    std::printf("  cache on  %10.3f ms   (%8.1f ns per lookup, %llu misses, "
+                "%llu hits, %.1f%% hit rate)\n",
+                cached_ms, ns_cached,
+                static_cast<unsigned long long>(traffic_stats.misses),
+                static_cast<unsigned long long>(traffic_stats.hits),
+                traffic_stats.hit_rate() * 100.0);
+    std::printf("  cache off %10.3f ms   (%8.1f ns per lookup, every one a full walk)\n",
+                uncached_ms, ns_uncached);
+    std::printf("  speedup   %10.1fx\n",
+                cached_ms == 0.0 ? 0.0 : uncached_ms / cached_ms);
+
     std::printf("\n  checksum %llu\n", static_cast<unsigned long long>(sink));
 
     if (failures == 0) {

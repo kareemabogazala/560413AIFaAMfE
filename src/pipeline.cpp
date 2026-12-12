@@ -85,6 +85,19 @@ FlowTable& Pipeline::EnsureTable(TableId id) {
     return it->second;
 }
 
+RuleId Pipeline::AddRule(TableId table, Rule rule) {
+    const RuleId id = EnsureTable(table).AddRule(rule);
+    ++revision_;
+    return id;
+}
+
+bool Pipeline::RemoveRule(TableId table, RuleId rule) {
+    FlowTable* t = Mutable(table);
+    if (t == nullptr || !t->RemoveRule(rule)) return false;
+    ++revision_;
+    return true;
+}
+
 const FlowTable* Pipeline::Find(TableId id) const {
     auto it = tables_.find(id);
     return it == tables_.end() ? nullptr : &it->second;
@@ -267,7 +280,7 @@ RuleLoadReport LoadRulesFromFile(const std::string& path,
         rule.cookie = cookie;
         rule.action = spec.has_goto ? Action::Goto : Action::Output;
         rule.next_table = spec.next_table;
-        pipeline->EnsureTable(spec.table).AddRule(rule);
+        pipeline->AddRule(spec.table, rule);
         ++report.added;
     }
     return report;

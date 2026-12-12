@@ -2,10 +2,10 @@ CXX      ?= c++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2
 
 BUILD := build
-LIB   := src/function_table.cpp src/registry.cpp src/pipeline.cpp
-HDRS  := src/function_table.h src/registry.h src/pipeline.h
+LIB   := src/function_table.cpp src/registry.cpp src/pipeline.cpp src/cache.cpp
+HDRS  := src/function_table.h src/registry.h src/pipeline.h src/cache.h
 BIN   := $(BUILD)/table_demo
-TESTS := $(BUILD)/scale_tests $(BUILD)/pipeline_tests
+TESTS := $(BUILD)/scale_tests $(BUILD)/pipeline_tests $(BUILD)/cache_tests
 
 all: $(BIN) $(TESTS)
 
@@ -21,6 +21,10 @@ $(BUILD)/pipeline_tests: $(LIB) test/pipeline_tests.cpp $(HDRS)
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) -Isrc $(LIB) test/pipeline_tests.cpp -o $@
 
+$(BUILD)/cache_tests: $(LIB) test/cache_tests.cpp $(HDRS)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) -Isrc $(LIB) test/cache_tests.cpp -o $@
+
 run: $(BIN)
 	./$(BIN) data/functions.db --rules data/pipeline.db
 
@@ -28,6 +32,7 @@ run: $(BIN)
 #   make test ARGS="100000 5 20000"
 test: $(TESTS)
 	./$(BUILD)/pipeline_tests
+	./$(BUILD)/cache_tests
 	./$(BUILD)/scale_tests $(ARGS)
 
 clean:
